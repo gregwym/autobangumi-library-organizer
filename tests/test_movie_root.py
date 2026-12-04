@@ -118,6 +118,8 @@ async def test_independent_movie_root_migrates_owned_outputs_and_collection_path
     assert next((folder / "_resources").rglob("Font.ttf")).read_bytes() == b"Fonts/Font.ttf"
     assert members() == {f"/scan/films/{work}", f"/scan/albums/{work}/CDs/OST"}
     assert not (movies / "Movies").exists()
+    assert not (Path(tv_root) / "Movies" / work).exists()
+    assert (Path(tv_root) / "Movies").is_dir()
     for name, old in initial_paths.items():
         if name in rows and rows[name]["action"] == "relocated":
             assert not old.exists()
