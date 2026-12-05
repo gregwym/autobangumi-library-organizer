@@ -159,12 +159,14 @@ def test_cleanup_preserves_configured_roots(env, root_kind):
     assert protected.is_dir()
 
 
-async def test_native_adoption_preserves_sibling_historical_archive(env):
+@pytest.mark.parametrize("nested_work", [False, True])
+async def test_native_adoption_preserves_sibling_historical_archive(env, nested_work):
     engine, task, source = env
-    old = Path(engine.options.library_root) / "NativeGroup" / "CurrentShow" / source.name
+    group = Path(engine.options.library_root) / "NativeGroup"
+    old = (group / "CurrentShow" if nested_work else group) / source.name
     old.parent.mkdir(parents=True)
     os.link(source, old)
-    marker = old.parent.parent / "UnrelatedShow" / "_resources" / ".ignore"
+    marker = group / "UnrelatedShow" / "_resources" / ".ignore"
     marker.parent.mkdir(parents=True)
     marker.touch()
     expected = fingerprint(marker)
@@ -177,5 +179,32 @@ async def test_native_adoption_preserves_sibling_historical_archive(env):
     row = result["results"][0]
     assert row["state"] == "linked" and row["action"] == "relocated"
     assert Path(row["target"]).read_bytes() == source.read_bytes()
-    assert not old.parent.exists()
+    assert old.parent.exists() == (not nested_work)
     assert marker.is_file() and fingerprint(marker) == expected
+
+
+async def test_archive_mapping_conflict_retry_cleans_previous_successful_work(env):
+    engine, task, source = env
+    task["files"][0]["name"] = "Fonts/font.ttf"
+    initial = await engine.preview(rule_id=task["rule_id"])
+    old_work = Path(initial["items"][0]["work_root"])
+    await engine.apply(initial["token"], rule_id=task["rule_id"])
+    engine.bridge.request_media_server_refresh = Mock()
+    engine.store.bind(task["key"], {"tmdb_id": 9})
+    changed = await engine.preview(rule_id=task["rule_id"])
+    conflict = Path(changed["items"][0]["target"])
+    conflict.parent.mkdir(parents=True)
+    conflict.write_bytes(b"different user content")
+    held = await engine.preview(rule_id=task["rule_id"])
+    result = await engine.apply(held["token"], rule_id=task["rule_id"])
+    assert result["results"][0]["state"] == "held"
+    assert conflict.read_bytes() == b"different user content"
+    engine.bridge.request_media_server_refresh.assert_not_called()
+    conflict.unlink()
+    result = await engine.apply(
+        (await engine.preview(rule_id=task["rule_id"]))["token"], rule_id=task["rule_id"]
+    )
+    assert result["results"][0]["state"] == "linked"
+    assert conflict.read_bytes() == source.read_bytes()
+    assert not old_work.exists()
+    engine.bridge.request_media_server_refresh.assert_called_once()

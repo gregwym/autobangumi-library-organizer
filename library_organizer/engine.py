@@ -549,7 +549,7 @@ class Engine:
                         for previous in self.store.get("last_items", [])
                         if previous["key"] == item["key"] and previous.get("target") == old
                     ),
-                    old_path.parent,
+                    None,
                 )
                 cleaned_directories.extend(
                     self.prune_empty_directories(old_path.parent, tree_root=old_work)
@@ -589,7 +589,7 @@ class Engine:
     def prune_empty_directories(self, directory, *, tree_root=None):
         """Recursively clean only the old work, then rmdir its empty ancestors."""
         directory = Path(directory).absolute()
-        tree_root = Path(tree_root or directory).absolute()
+        tree_root = Path(tree_root).absolute() if tree_root else None
         roots = [Path(r).resolve() for r in self.options.media_roots]
         roots.sort(key=lambda r: len(r.parts), reverse=True)
         root = next((r for r in roots if r in directory.parents), None)
@@ -616,7 +616,7 @@ class Engine:
                         or any(candidate == p or candidate in p.parents for p in protected)
                     ):
                         return removed
-                    if not directory.is_relative_to(tree_root):
+                    if tree_root is None or not directory.is_relative_to(tree_root):
                         continue
                     for child in candidate.iterdir():
                         child = contained(root, child)
@@ -704,9 +704,14 @@ class Engine:
         for item, result in zip(plan["items"], results, strict=True):
             result.update(name=item["name"], source=item["source"], target=item["target"])
         self.store.set("last_results", results)
-        processed = {i["key"] for i in plan["items"]}
+        published = [
+            item
+            for item, result in zip(plan["items"], results, strict=True)
+            if result["state"] in {"linked", "exists"}
+        ]
+        processed = {i["key"] for i in published}
         retained = [i for i in self.store.get("last_items", []) if i["key"] not in processed]
-        self.store.set("last_items", retained + plan["items"])
+        self.store.set("last_items", retained + published)
         for rid in {t.get("rule_id") for t in tasks}:
             if rid is None:
                 continue
