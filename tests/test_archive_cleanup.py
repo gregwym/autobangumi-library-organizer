@@ -1,5 +1,6 @@
+import os
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from test_engine import env as env
@@ -156,3 +157,25 @@ def test_cleanup_preserves_configured_roots(env, root_kind):
     leaf.mkdir(parents=True)
     engine.prune_empty_directories(leaf)
     assert protected.is_dir()
+
+
+async def test_native_adoption_preserves_sibling_historical_archive(env):
+    engine, task, source = env
+    old = Path(engine.options.library_root) / "NativeGroup" / "CurrentShow" / source.name
+    old.parent.mkdir(parents=True)
+    os.link(source, old)
+    marker = old.parent.parent / "UnrelatedShow" / "_resources" / ".ignore"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    expected = fingerprint(marker)
+    engine.bridge.legacy_layout = AsyncMock(
+        return_value={"records": {str(old): [fingerprint(source), fingerprint(old)]}}
+    )
+    plan = await engine.preview(rule_id=task["rule_id"])
+    assert plan["items"][0]["operation"] == "adopt"
+    result = await engine.apply(plan["token"], rule_id=task["rule_id"])
+    row = result["results"][0]
+    assert row["state"] == "linked" and row["action"] == "relocated"
+    assert Path(row["target"]).read_bytes() == source.read_bytes()
+    assert not old.parent.exists()
+    assert marker.is_file() and fingerprint(marker) == expected

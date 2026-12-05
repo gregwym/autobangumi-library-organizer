@@ -543,7 +543,17 @@ class Engine:
                     old_path.unlink()
                     library_changed |= "_resources" not in old_path.parts
                     self.audit.emit("file.remove.finish", target=str(old_path))
-                cleaned_directories.extend(self.prune_empty_directories(old_path.parent))
+                old_work = next(
+                    (
+                        previous["work_root"]
+                        for previous in self.store.get("last_items", [])
+                        if previous["key"] == item["key"] and previous.get("target") == old
+                    ),
+                    old_path.parent,
+                )
+                cleaned_directories.extend(
+                    self.prune_empty_directories(old_path.parent, tree_root=old_work)
+                )
                 obsolete.append(old)
             library_changed |= any("_resources" not in Path(p).parts for p in cleaned_directories)
             label = {
@@ -576,9 +586,10 @@ class Engine:
                 "library_changed": library_changed,
             }
 
-    def prune_empty_directories(self, directory):
-        """Prune old empty trees, allowing only empty .ignore files, within configured roots."""
+    def prune_empty_directories(self, directory, *, tree_root=None):
+        """Recursively clean only the old work, then rmdir its empty ancestors."""
         directory = Path(directory).absolute()
+        tree_root = Path(tree_root or directory).absolute()
         roots = [Path(r).resolve() for r in self.options.media_roots]
         roots.sort(key=lambda r: len(r.parts), reverse=True)
         root = next((r for r in roots if r in directory.parents), None)
@@ -605,6 +616,8 @@ class Engine:
                         or any(candidate == p or candidate in p.parents for p in protected)
                     ):
                         return removed
+                    if not directory.is_relative_to(tree_root):
+                        continue
                     for child in candidate.iterdir():
                         child = contained(root, child)
                         if child.is_dir():
