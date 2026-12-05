@@ -543,8 +543,19 @@ class Engine:
                     old_path.unlink()
                     library_changed |= "_resources" not in old_path.parts
                     self.audit.emit("file.remove.finish", target=str(old_path))
-                cleaned_directories.extend(self.prune_empty_directories(old_path.parent))
+                old_work = next(
+                    (
+                        previous["work_root"]
+                        for previous in self.store.get("last_items", [])
+                        if previous["key"] == item["key"] and previous.get("target") == old
+                    ),
+                    None,
+                )
+                cleaned_directories.extend(
+                    self.prune_empty_directories(old_path.parent, tree_root=old_work)
+                )
                 obsolete.append(old)
+            library_changed |= any("_resources" not in Path(p).parts for p in cleaned_directories)
             label = {
                 "hardlink": "硬链",
                 "reflink": "Reflink",
@@ -575,9 +586,10 @@ class Engine:
                 "library_changed": library_changed,
             }
 
-    def prune_empty_directories(self, directory):
-        """Prune only the old file's empty ancestors, bounded by configured roots."""
+    def prune_empty_directories(self, directory, *, tree_root=None):
+        """Recursively clean only the old work, then rmdir its empty ancestors."""
         directory = Path(directory).absolute()
+        tree_root = Path(tree_root).absolute() if tree_root else None
         roots = [Path(r).resolve() for r in self.options.media_roots]
         roots.sort(key=lambda r: len(r.parts), reverse=True)
         root = next((r for r in roots if r in directory.parents), None)
@@ -585,23 +597,49 @@ class Engine:
             return []
         source = Path(self.options.source_root).resolve()
         protected = [source, *roots]
+        protected.extend(
+            (Path(self.options.library_root) / name).resolve()
+            for name in (self.options.tv_subdirectory, self.options.movie_subdirectory)
+            if name
+        )
         if self.options.collections_root:
             protected.append(Path(self.options.collections_root).resolve())
         removed = []
         while root in directory.parents:
             try:
-                directory = contained(root, directory)
-                if (
-                    source == directory
-                    or source in directory.parents
-                    or any(directory == p or directory in p.parents for p in protected)
-                ):
-                    break
-                directory.rmdir()
+                directories, markers = [directory], []
+                for candidate in directories:
+                    candidate = contained(root, candidate)
+                    if (
+                        source == candidate
+                        or source in candidate.parents
+                        or any(candidate == p or candidate in p.parents for p in protected)
+                    ):
+                        return removed
+                    if tree_root is None or not directory.is_relative_to(tree_root):
+                        continue
+                    for child in candidate.iterdir():
+                        child = contained(root, child)
+                        if child.is_dir():
+                            directories.append(child)
+                        elif (
+                            child.name == ".ignore"
+                            and child.is_file()
+                            and child.stat().st_size == 0
+                        ):
+                            markers.append(child)
+                        else:
+                            return removed
+                # Check the whole tree before removing any exclusion markers.
+                for marker in markers:
+                    contained(root, marker).unlink()
+                    self.audit.emit("archive.exclude.removed", target=str(marker))
+                for empty in reversed(directories):
+                    contained(root, empty).rmdir()
+                    removed.append(str(empty))
+                    self.audit.emit("directory.removed", target=str(empty))
             except OSError, ValueError:
                 break
-            removed.append(str(directory))
-            self.audit.emit("directory.removed", target=str(directory))
             directory = directory.parent
         return removed
 
@@ -666,9 +704,14 @@ class Engine:
         for item, result in zip(plan["items"], results, strict=True):
             result.update(name=item["name"], source=item["source"], target=item["target"])
         self.store.set("last_results", results)
-        processed = {i["key"] for i in plan["items"]}
+        published = [
+            item
+            for item, result in zip(plan["items"], results, strict=True)
+            if result["state"] in {"linked", "exists"}
+        ]
+        processed = {i["key"] for i in published}
         retained = [i for i in self.store.get("last_items", []) if i["key"] not in processed]
-        self.store.set("last_items", retained + plan["items"])
+        self.store.set("last_items", retained + published)
         for rid in {t.get("rule_id") for t in tasks}:
             if rid is None:
                 continue
